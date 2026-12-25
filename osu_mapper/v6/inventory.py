@@ -150,7 +150,14 @@ def scan(root: Path) -> dict:
     # Do not silently interpret legacy text pointers (which may target unrelated folders).
     for p in paths:
         if p.suffix.lower() == '.txt' and p.parent == root:
-            sources.append({'path': p.relative_to(root).as_posix(), 'kind': 'legacy_text', 'status': 'unresolved'})
+            try:
+                lines = p.read_text(encoding='utf-8-sig').splitlines()
+                active = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith(('#', '//'))]
+                # The tracked sources.example.txt is documentation, not a missing corpus.
+                sources.append({'path': p.relative_to(root).as_posix(), 'kind': 'legacy_text',
+                                'status': 'unresolved' if active else 'inactive_template', 'sha256': file_hash(p)})
+            except (OSError, UnicodeError) as e:
+                sources.append({'path': p.relative_to(root).as_posix(), 'kind': 'legacy_text', 'status': 'unreadable', 'reason': str(e)})
     body = {'version': 1, 'sources': sources, 'records': sorted(records, key=lambda r: (r['record_id'],r['source'])),
-            'rejected': rejects, 'ready_for_review': bool(records) and all(s['status'] == 'read' for s in sources)}
+            'rejected': rejects, 'ready_for_review': bool(records) and all(s['status'] in ('read', 'inactive_template') for s in sources)}
     return {**body, 'inventory_sha256': digest(body)}

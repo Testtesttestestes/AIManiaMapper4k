@@ -95,6 +95,16 @@ class TestExactEvents(unittest.TestCase):
 
 
 class TestManifest(unittest.TestCase):
+    def test_comment_only_legacy_template_is_not_a_missing_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td); archive(p/'real.osz',chart(1))
+            pointer=p/'sources.example.txt'; pointer.write_text('# example\n// disabled\n',encoding='utf-8')
+            inv=scan(p);self.assertTrue(inv['ready_for_review'])
+            self.assertEqual(next(x for x in inv['sources'] if x['kind']=='legacy_text')['status'],'inactive_template')
+            pointer.write_text('F:/local-user-data\n',encoding='utf-8')
+            inv=scan(p);self.assertFalse(inv['ready_for_review'])
+            self.assertEqual(next(x for x in inv['sources'] if x['kind']=='legacy_text')['status'],'unresolved')
+
     def test_exact_hashes_and_relocation(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
