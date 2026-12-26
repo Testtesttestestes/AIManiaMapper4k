@@ -30,6 +30,8 @@ class AudioContext:
     phrase_valid: torch.Tensor
     source_weights: torch.Tensor
     frame_phrase: torch.Tensor
+    phrase_frame_present: torch.Tensor | None = None
+    phrase_audio_known: torch.Tensor | None = None
 
 
 class OrderedContext(nn.Module):
@@ -48,6 +50,7 @@ class OrderedContext(nn.Module):
         self.sources=nn.ModuleList(nn.Linear(w,d) for w in self.widths)
         self.score=nn.Linear(d,1)
         self.availability=nn.Linear(len(groups),d,bias=False)
+        self.phrase_support=nn.Linear(2,d,bias=False)
         self.local=nn.Conv1d(d,d,3,padding=1)
         self.coarse=nn.Conv1d(d,d,3,padding=1)
         self.join=nn.Linear(d*2,d)
@@ -113,12 +116,17 @@ class OrderedContext(nn.Module):
         full=(full+h).masked_fill(~frame_valid[...,None],0)
         sums=full.new_zeros(B,P,self.d).scatter_add(1,ids[...,None].expand(-1,-1,self.d),full)
         n=full.new_zeros(B,P).scatter_add(1,ids,frame_valid.to(full.dtype))
-        if (n[phrase_valid]==0).any(): raise ValueError("valid phrase without observed frame")
-        phrase=sums/n.clamp_min(1)[...,None]+position_ms(phrase_ms,self.d).to(full.dtype)
+        # Fractional red-line transitions may be shorter than one 10-ms frame.
+        # Retain them as ordered physical phrases, but never invent audio for them.
+        frame_present=(n>0)&phrase_valid
+        observed=full.new_zeros(B,P).scatter_add(1,ids,source_valid.any(-1).to(full.dtype))
+        audio_known=(observed>0)&phrase_valid
+        support=torch.stack((frame_present,audio_known),dim=-1).to(full.dtype)
+        phrase=sums/n.clamp_min(1)[...,None]+position_ms(phrase_ms,self.d).to(full.dtype)+self.phrase_support(support)
         if self.cond is not None:
             ctrl=controls.masked_fill(~control_known,0)
             if not torch.isfinite(ctrl).all():raise ValueError("invalid known control")
             phrase=phrase+self.cond(torch.cat((ctrl,control_known.to(ctrl.dtype)),dim=-1))
         phrase=self.phrase_norm(self.sequence(phrase,src_key_padding_mask=~phrase_valid)).masked_fill(~phrase_valid[...,None],0)
         frames=self.frame_norm(full+phrase.gather(1,ids[...,None].expand(-1,-1,self.d))).masked_fill(~frame_valid[...,None],0)
-        return AudioContext(frames,phrase,frame_valid,phrase_valid,weights,ids)
+        return AudioContext(frames,phrase,frame_valid,phrase_valid,weights,ids,frame_present,audio_known)

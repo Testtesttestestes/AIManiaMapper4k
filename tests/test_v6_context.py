@@ -51,3 +51,20 @@ class TestContext(unittest.TestCase):
         self.assertFalse(out.source_weights[:,0].any())
         out.frames[:,:,0].sum().backward()
         self.assertGreater(float(self.m.sources[0].weight.grad.abs().sum()),0)
+
+    def test_subframe_red_line_phrase_without_grid_point(self):
+        # A real-corpus measurement found five internal phrases shorter than
+        # 10ms with no grid start. Reproduce geometry without a music sample.
+        starts=torch.tensor([[0.,20.714285714296,21.,80.]],dtype=torch.float64)
+        ids=torch.tensor([[0,0,0,2,2,2,2,2,3,3,3,3]])
+        pv=torch.ones(1,4,dtype=torch.bool)
+        controls=torch.zeros(1,4,2);known=torch.zeros_like(controls,dtype=torch.bool)
+        a=self.forward(phrase_index=ids,phrase_ms=starts,phrase_valid=pv,controls=controls,control_known=known)
+        self.assertTrue(torch.isfinite(a.phrases).all())
+        self.assertEqual(a.phrase_frame_present.tolist(),[[True,False,True,True]])
+        self.assertEqual(a.phrase_audio_known.tolist(),[[True,False,True,True]])
+        self.assertTrue(a.phrase_valid[0,1])
+        s=self.s.clone();s[:,:3]=False
+        b=self.forward(source_valid=s,phrase_index=ids,phrase_ms=starts,phrase_valid=pv,controls=controls,control_known=known)
+        self.assertEqual(b.phrase_frame_present.tolist(),[[True,False,True,True]])
+        self.assertEqual(b.phrase_audio_known.tolist(),[[False,False,True,True]])
