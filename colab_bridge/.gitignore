@@ -1,0 +1,10 @@
+spool/
+official-colab-mcp/
+rclone-*/
+colab-workspace*/
+colab-workspace*.zip
+colab-workspace*.py
+*.partial
+*.conf
+*.token
+__pycache__/

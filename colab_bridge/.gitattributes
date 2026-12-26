@@ -1,0 +1,4 @@
+# Preserve verified producer/worker byte identity across OS
+*.py -text
+*.ipynb -text
+*.zip binary
