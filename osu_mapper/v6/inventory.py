@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from pathlib import Path
+from pathlib import Path,PurePosixPath
+from decimal import Decimal, InvalidOperation
 import re
 import unicodedata
 import zipfile
@@ -31,16 +32,51 @@ def normalized_name(s: str) -> str:
     return ' '.join(s.split())
 
 
-def audio_ref(wanted: str, names: list[str]) -> str:
-    key = wanted.replace('\\', '/').strip().casefold()
-    if not key or key in ('virtual', 'none', 'null'):
+def _relative_member(name: str) -> str:
+    name=name.replace(chr(92),'/').strip()
+    p=PurePosixPath(name)
+    if not name or p.is_absolute() or '..' in p.parts or ':' in name or p.as_posix()=='.':
+        raise ValueError('unsafe or empty relative member')
+    return p.as_posix()
+
+
+def audio_ref(wanted: str, names: list[str], *, chart: str='') -> str:
+    key=_relative_member(wanted)
+    if key.casefold() in ('virtual','none','null'):
         raise ValueError('missing or virtual audio reference')
-    exact = [n for n in names if n.replace('\\', '/').casefold() == key]
-    basename = [n for n in names if n.replace('\\', '/').casefold().split('/')[-1] == key.split('/')[-1]]
-    matches = exact or basename
-    if len(matches) != 1 or Path(matches[0]).suffix.lower() not in AUDIO_EXTS:
-        raise ValueError('missing or ambiguous exact audio reference')
+    if chart:
+        key=(PurePosixPath(_relative_member(chart)).parent/key).as_posix()
+    matches=[]
+    for n in names:
+        try:
+            if _relative_member(n).casefold()==key.casefold():matches.append(n)
+        except ValueError:
+            continue
+    if len(matches)!=1 or Path(matches[0]).suffix.lower() not in AUDIO_EXTS:
+        raise ValueError('missing or ambiguous chart-relative audio reference')
     return matches[0]
+
+
+def _integer(raw: str) -> int:
+    try:v=Decimal(raw.strip())
+    except InvalidOperation as e:raise ValueError('invalid raw integer field') from e
+    if not v.is_finite() or v!=v.to_integral_value():
+        raise ValueError('fractional or nonfinite raw integer field')
+    return int(v)
+
+
+def _mapping(lines):
+    return {k.strip():v.strip() for line in lines if ':' in line for k,v in [line.split(':',1)]}
+
+
+def _strict_timing(raw: str):
+    fields=raw.split(',')
+    if len(fields)<2:raise ValueError('missing timing fields')
+    for i in range(2,min(len(fields),8)):
+        if not fields[i].strip():continue
+        value=_integer(fields[i])
+        if i==2 and value<1:raise ValueError('invalid meter')
+        if i==6 and value not in (0,1):raise ValueError('invalid timing inheritance flag')
 
 
 def _inspect(source: str, source_hash: str, names: list[str], read, records: list, rejects: list) -> None:
@@ -61,6 +97,9 @@ def _inspect(source: str, source_hash: str, names: list[str], read, records: lis
                 rejects.append({'source': source, 'chart': name, 'reason': 'not supported 4K mania', 'classification': 'excluded'})
                 continue
             sections = _split_sections(text)
+            general=_mapping(sections.get('General',[]));difficulty=_mapping(sections.get('Difficulty',[]))
+            if _integer(general.get('Mode','0'))!=3 or _integer(difficulty.get('CircleSize','0'))!=4:
+                raise ValueError('invalid raw mania mode/key count')
             if not math.isfinite(chart.overall_difficulty) or not math.isfinite(chart.hp_drain):
                 raise ValueError('nonfinite chart difficulty')
             if not chart.notes or len(chart.notes) != len(sections.get('HitObjects', [])) or any(parse_hit_object(x, 4) is None for x in sections.get('HitObjects', [])):
@@ -68,20 +107,20 @@ def _inspect(source: str, source_hash: str, names: list[str], read, records: lis
             # Existing parser rounds/clamps or substitutes fields. A V6 target must not accept that silently.
             for line in sections.get('HitObjects', []):
                 fields = line.split(',')
-                x, t, typ = float(fields[0]), float(fields[2]), int(fields[3])
-                if not 0 <= x < 512 or t != int(t) or not (typ & 1 or typ & 128) or (typ & 1 and typ & 128):
+                x, y, t, typ = (_integer(fields[i]) for i in (0,1,2,3))
+                if not 0 <= x < 512 or not 0<=y<=384 or t<0 or typ<0 or typ & ~(1|128|4|16|32|64) or not (typ & 1 or typ & 128) or (typ & 1 and typ & 128):
                     raise ValueError('unsupported hit object coordinates/type')
                 if typ & 128:
-                    end = float(fields[5].split(':')[0])
-                    if end != int(end):
-                        raise ValueError('fractional LN endpoint')
+                    end = _integer(fields[5].split(':')[0])
+                    if end<=t:raise ValueError('invalid event interval/type')
+            for raw_timing in sections.get('TimingPoints',[]):_strict_timing(raw_timing)
             if len(chart.timing_points) != len(sections.get('TimingPoints', [])) or any(parse_timing_point(x) is None for x in sections.get('TimingPoints', [])):
                 raise ValueError('partially parsed timing points')
             if not chart.red_lines() or any(not math.isfinite(t.time) or not math.isfinite(t.beat_len) or t.meter < 1 or (t.uninherited and t.beat_len <= 0) for t in chart.timing_points):
                 raise ValueError('missing or invalid timing point')
             if keysound_share(text) > MAX_KEYSOUND_SHARE:
                 raise ValueError('keysounded chart without reliable single source audio')
-            audio = audio_ref(chart.metadata.get('AudioFilename', ''), names)
+            audio = audio_ref(chart.metadata.get('AudioFilename', ''), names,chart=name)
             if audio not in cache:
                 cache[audio] = sha256_bytes(read(audio))
             audio_hash = cache[audio]
@@ -98,7 +137,7 @@ def _inspect(source: str, source_hash: str, names: list[str], read, records: lis
                             'source': source, 'source_sha256': source_hash, 'chart': name,
                             'chart_sha256': raw_hash, 'notes_sha256': note_hash, 'audio': audio,
                             'audio_sha256': audio_hash, 'aliases': aliases,
-                            'set_id': meta.get('BeatmapSetID', ''), 'notes': chart.canonical_notes(),
+                            'set_id': meta.get('BeatmapSetID', ''), 'beatmap_id': meta.get('BeatmapID',''), 'notes': chart.canonical_notes(),
                             'timing': [t.as_tuple() for t in chart.timing_points], 'provenance': 'unknown'})
         except (ValueError, KeyError, IndexError, OSError, OverflowError, RuntimeError) as e:
             rejects.append({'source': source, 'chart': name, 'reason': str(e), 'classification': 'quarantine'})
@@ -158,6 +197,6 @@ def scan(root: Path) -> dict:
                                 'status': 'unresolved' if active else 'inactive_template', 'sha256': file_hash(p)})
             except (OSError, UnicodeError) as e:
                 sources.append({'path': p.relative_to(root).as_posix(), 'kind': 'legacy_text', 'status': 'unreadable', 'reason': str(e)})
-    body = {'version': 1, 'sources': sources, 'records': sorted(records, key=lambda r: (r['record_id'],r['source'])),
+    body = {'version': 2, 'sources': sources, 'records': sorted(records, key=lambda r: (r['record_id'],r['source'])),
             'rejected': rejects, 'ready_for_review': bool(records) and all(s['status'] in ('read', 'inactive_template') for s in sources)}
     return {**body, 'inventory_sha256': digest(body)}

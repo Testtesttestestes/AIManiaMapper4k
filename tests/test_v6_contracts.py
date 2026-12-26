@@ -147,8 +147,8 @@ class TestManifest(unittest.TestCase):
             training=[r['record_id'] for r in frozen['records'] if r['split']=='train']
             held=[r['record_id'] for r in frozen['records'] if r['split']=='test']
             art={'artifact_sha256':'f'*64,'manifest_sha256':frozen['manifest_sha256'],'training_record_ids':training}
-            verify_training_lineage(art,frozen)
-            with self.assertRaises(ValueError): verify_training_lineage({**art,'training_record_ids':training+held},frozen)
+            verify_training_lineage(art,frozen,inventory=inv,review=rev)
+            with self.assertRaises(ValueError): verify_training_lineage({**art,'training_record_ids':training+held},frozen,inventory=inv,review=rev)
             by={r['locations'][0]:r for r in frozen['records']}
             self.assertEqual(len({by[k]['component_id'] for k in ('first.osz','rate.osz','sameaudio.osz','derived.osz')}),1)
             self.assertEqual(by['derived.osz']['split'],'quarantine');self.assertFalse(by['derived.osz']['human_target'])
@@ -195,14 +195,15 @@ class TestManifest(unittest.TestCase):
 
 class TestCache(unittest.TestCase):
     def test_schema_order_and_content_positive_negative(self):
-        columns=[{'name':'source','start':0,'width':2,'frame_ms':10,'units':'features','availability_mask':'known'},
-                 {'name':'known','start':2,'width':1,'frame_ms':10,'units':'bool'}]
+        columns=[{'name':'source','start':0,'width':2,'frame_ms':10,'units':'features','role':'feature','dtype':'float32','availability_mask':'known','padding_mask':'physical'},
+                 {'name':'known','start':2,'width':1,'frame_ms':10,'units':'bool','role':'availability_mask','dtype':'bool'},
+                 {'name':'physical','start':3,'width':1,'frame_ms':10,'units':'bool','role':'padding_mask','dtype':'bool'}]
         key=lambda **kw:feature_cache_key(**{'audio_sha256':'a'*64,'producer_sha256':'b'*64,'schema':columns,'config':{'sample_rate':24000},'encoder_weights':{'encoder':'c'*64},**kw})
         self.assertNotEqual(key(),key(audio_sha256='e'*64))
         self.assertNotEqual(key(),key(producer_sha256='e'*64))
         self.assertNotEqual(key(),key(encoder_weights={'encoder':'e'*64}))
         self.assertNotEqual(key(),key(config={'sample_rate':48000}))
-        reversed_columns=[{**columns[1],'start':0},{**columns[0],'start':1}]
+        reversed_columns=[{**columns[1],'start':0},{**columns[0],'start':1},columns[2]]
         self.assertNotEqual(key(),key(schema=reversed_columns))
         with self.assertRaises(ValueError):feature_schema_id(columns[::-1])
         with self.assertRaises(ValueError):feature_schema_id([columns[0]])

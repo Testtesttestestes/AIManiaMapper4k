@@ -32,6 +32,68 @@ class AudioContext:
     frame_phrase: torch.Tensor
     phrase_frame_present: torch.Tensor | None = None
     phrase_audio_known: torch.Tensor | None = None
+    frame_ms: torch.Tensor | None = None
+    phrase_start_ms: torch.Tensor | None = None
+
+    def absolute_frame_ids(self, frame_ms: int=10) -> torch.Tensor:
+        if type(frame_ms) is not int or frame_ms<1 or self.frame_ms is None:
+            raise ValueError("explicit physical frame timestamps required")
+        t=self.frame_ms
+        if t.shape!=self.frame_valid.shape or t.dtype!=torch.long:
+            raise ValueError("invalid physical frame timestamps")
+        if ((t[self.frame_valid]<0)|(t[self.frame_valid]%frame_ms!=0)).any():
+            raise ValueError("memory is not on the absolute decoder grid")
+        ids=t//frame_ms
+        if (self.frame_valid[:,1:] & ~self.frame_valid[:,:-1]).any() or ((ids[:,1:]<=ids[:,:-1]) & self.frame_valid[:,1:]).any():
+            raise ValueError("frame ids must be strictly ordered with trailing padding")
+        return ids.masked_fill(~self.frame_valid,-1)
+
+    def local_indices(self, absolute: torch.Tensor, frame_ms: int=10) -> torch.Tensor:
+        ids=self.absolute_frame_ids(frame_ms)
+        if absolute.dtype!=torch.long or absolute.ndim<2 or absolute.shape[0]!=ids.shape[0] or (absolute<0).any():
+            raise ValueError("invalid absolute frame target")
+        shape=absolute.shape
+        flat=absolute.reshape(shape[0],-1)
+        sorted_ids=ids.masked_fill(~self.frame_valid,torch.iinfo(torch.long).max)
+        loc=torch.searchsorted(sorted_ids.contiguous(),flat.contiguous()).clamp_max(ids.shape[1]-1)
+        if not (self.frame_valid.gather(1,loc)&(ids.gather(1,loc)==flat)).all():
+            raise ValueError("absolute frame target outside visible memory")
+        return loc.reshape(shape)
+
+    def project_global_mask(self, allowed: torch.Tensor, frame_ms: int=10) -> torch.Tensor:
+        """Gather a full-song coarse mask by absolute frame ID, never by crop index."""
+        ids=self.absolute_frame_ids(frame_ms)
+        if allowed.dtype!=torch.bool or allowed.ndim<2 or allowed.shape[0]!=ids.shape[0] or not allowed.shape[-1]:
+            raise ValueError("invalid absolute coarse mask")
+        if (ids[self.frame_valid]>=allowed.shape[-1]).any():
+            raise ValueError("visible frame outside global mask")
+        view=(ids.shape[0],)+(1,)*(allowed.ndim-2)+(ids.shape[1],)
+        ix=ids.clamp_min(0).reshape(view).expand(*allowed.shape[:-1],ids.shape[1])
+        return allowed.gather(-1,ix)&self.frame_valid.reshape(view)
+
+
+    def absolute_choices(self,local: torch.Tensor,frame_ms: int=10) -> torch.Tensor:
+        """Map sampled local classifier indices back to physical frame IDs.
+
+        The extra final class is stop/EOS and maps to -1.
+        """
+        ids=self.absolute_frame_ids(frame_ms);T=ids.shape[1]
+        if local.dtype!=torch.long or local.ndim<2 or local.shape[0]!=ids.shape[0] or ((local<0)|(local>T)).any():
+            raise ValueError("invalid local pointer choice")
+        flat=local.reshape(local.shape[0],-1);ix=flat.clamp_max(T-1)
+        if not ((flat==T)|self.frame_valid.gather(1,ix)).all():
+            raise ValueError("local choice points at padding")
+        return torch.where(flat==T,torch.full_like(flat,-1),ids.gather(1,ix)).reshape(local.shape)
+
+    def select_absolute_frames(self,absolute: torch.Tensor,frame_ms: int=10):
+        """Slice already-encoded full-song memory, retaining global phrase context."""
+        if absolute.ndim!=2 or not absolute.shape[1] or (absolute[:,1:]<=absolute[:,:-1]).any():
+            raise ValueError("selected frames must be a nonempty ordered sequence")
+        ix=self.local_indices(absolute,frame_ms)
+        gather=lambda x:x.gather(1,ix[...,None].expand(-1,-1,x.shape[-1]))
+        return AudioContext(gather(self.frames),self.phrases,self.frame_valid.gather(1,ix),self.phrase_valid,
+                            gather(self.source_weights),self.frame_phrase.gather(1,ix),
+                            self.phrase_frame_present,self.phrase_audio_known,self.frame_ms.gather(1,ix),self.phrase_start_ms)
 
 
 class OrderedContext(nn.Module):
@@ -104,7 +166,7 @@ class OrderedContext(nn.Module):
         logits=torch.where(known,logits,torch.zeros_like(logits))
         weights=logits.softmax(-1).masked_fill(~source_valid,0)
         h=(e*weights[...,None].to(e.dtype)).sum(2)+self.availability(source_valid.to(e.dtype))
-        h=(h+position_ms(frame_ms,self.d).to(h.dtype)).masked_fill(~frame_valid[...,None],0)
+        h=(h+position_ms(frame_ms.masked_fill(~frame_valid,0),self.d).to(h.dtype)).masked_fill(~frame_valid[...,None],0)
         local=F.gelu(self.local(h.transpose(1,2)).transpose(1,2)).masked_fill(~frame_valid[...,None],0)
         # 4-frame masked mean; never pack unrelated source padding as silence.
         pad=(-T)%4
@@ -114,19 +176,23 @@ class OrderedContext(nn.Module):
         coarse=F.gelu(self.coarse(pooled.transpose(1,2)).transpose(1,2)).masked_fill(~v.any(-1)[...,None],0)
         full=self.join(torch.cat((local,coarse.repeat_interleave(4,dim=1)[:,:T]),-1))
         full=(full+h).masked_fill(~frame_valid[...,None],0)
-        sums=full.new_zeros(B,P,self.d).scatter_add(1,ids[...,None].expand(-1,-1,self.d),full)
-        n=full.new_zeros(B,P).scatter_add(1,ids,frame_valid.to(full.dtype))
+        sums=torch.zeros(B,P,self.d,device=full.device,dtype=torch.float32).scatter_add(1,ids[...,None].expand(-1,-1,self.d),full.float())
+        n=torch.zeros(B,P,device=full.device,dtype=torch.float32).scatter_add(1,ids,frame_valid.float())
         # Fractional red-line transitions may be shorter than one 10-ms frame.
         # Retain them as ordered physical phrases, but never invent audio for them.
         frame_present=(n>0)&phrase_valid
-        observed=full.new_zeros(B,P).scatter_add(1,ids,source_valid.any(-1).to(full.dtype))
+        observed=torch.zeros(B,P,device=full.device,dtype=torch.float32).scatter_add(1,ids,source_valid.any(-1).float())
         audio_known=(observed>0)&phrase_valid
         support=torch.stack((frame_present,audio_known),dim=-1).to(full.dtype)
-        phrase=sums/n.clamp_min(1)[...,None]+position_ms(phrase_ms,self.d).to(full.dtype)+self.phrase_support(support)
+        safe_phrase_ms=phrase_ms.masked_fill(~phrase_valid,0)
+        phrase=(sums/n.clamp_min(1)[...,None]).to(full.dtype)+position_ms(safe_phrase_ms,self.d).to(full.dtype)+self.phrase_support(support)
         if self.cond is not None:
             ctrl=controls.masked_fill(~control_known,0)
             if not torch.isfinite(ctrl).all():raise ValueError("invalid known control")
             phrase=phrase+self.cond(torch.cat((ctrl,control_known.to(ctrl.dtype)),dim=-1))
-        phrase=self.phrase_norm(self.sequence(phrase,src_key_padding_mask=~phrase_valid)).masked_fill(~phrase_valid[...,None],0)
+        phrase=phrase.masked_fill(~phrase_valid[...,None],0)
+        for layer in self.sequence.layers:
+            phrase=layer(phrase,src_key_padding_mask=~phrase_valid).masked_fill(~phrase_valid[...,None],0)
+        phrase=self.phrase_norm(phrase).masked_fill(~phrase_valid[...,None],0)
         frames=self.frame_norm(full+phrase.gather(1,ids[...,None].expand(-1,-1,self.d))).masked_fill(~frame_valid[...,None],0)
-        return AudioContext(frames,phrase,frame_valid,phrase_valid,weights,ids,frame_present,audio_known)
+        return AudioContext(frames,phrase,frame_valid,phrase_valid,weights,ids,frame_present,audio_known,frame_ms.masked_fill(~frame_valid,0),safe_phrase_ms)

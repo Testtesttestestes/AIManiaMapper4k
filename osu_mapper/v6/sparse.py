@@ -97,13 +97,15 @@ class SparseFFN(nn.Module):
             # No capacity factor, no drop, and no repeated CUDA scatter-adds.
             order = torch.argsort(selected.reshape(-1),stable=True)
             slots = shared.new_zeros((nnz*2,self.d))
+            chunks=[]
             start=0
             for expert, count in zip(self.experts,counts.tolist()):
                 if count:
                     slot_ids=order[start:start+count]
                     values=expert(x.index_select(0,slot_ids//2))
-                    slots=slots.index_copy(0,slot_ids,values.to(slots.dtype))
+                    chunks.append(values.to(slots.dtype))
                 start+=count
+            if chunks:slots=slots.index_copy(0,order,torch.cat(chunks,dim=0))
             routed=slots.reshape(nnz,2,self.d)
         mix = (routed.float()*w[...,None]).sum(dim=1)
         real = (shared.float()+mix).to(hidden.dtype)

@@ -89,28 +89,40 @@ def router_balance_term(prob: torch.Tensor, valid: torch.Tensor, plan: RoutePlan
 class UpdateClock:
     """Successful optimizer updates, not calls to scaler.step.
 
-    Call finish once after accumulated backward. On an overflow, no scheduled
+    Call finish once after accumulated backward; valid_support is global active
+    objective support (including authorized auxiliaries), not gradient norm.
+    All ranks must agree before finish. On an overflow, no scheduled
     side effects run. The caller saves scaler, optimizer, RNG, model and this
     clock together. DDP synchronization of skip decisions is a separate task.
     """
     attempted: int = 0
     successful: int = 0
 
-    def finish(self, optimizer, *, scaler=None, max_grad_norm=None, callbacks=()) -> bool:
+    def finish(self, optimizer, *, valid_support: float, scaler=None, max_grad_norm=None, callbacks=()) -> bool:
         params = [p for g in optimizer.param_groups for p in g['params'] if p.grad is not None]
-        if not params:
+        if type(valid_support) not in (int,float) or not math.isfinite(valid_support) or valid_support<0:
+            raise ValueError('explicit global valid support required')
+        if not params and valid_support>0:
             raise ValueError('optimizer has no accumulated gradients')
         if max_grad_norm is not None and (not math.isfinite(max_grad_norm) or max_grad_norm <= 0):
             raise ValueError('invalid gradient norm limit')
         self.attempted += 1
+        if valid_support==0:
+            optimizer.zero_grad(set_to_none=True)
+            return False
         amp = scaler is not None and scaler.is_enabled()
         if amp:
             scaler.unscale_(optimizer)
         finite = all(bool(torch.isfinite(p.grad).all()) for p in params)
         norm_ok = finite
         if finite and max_grad_norm is not None:
-            norm = torch.nn.utils.clip_grad_norm_(params,max_grad_norm)
-            norm_ok = bool(torch.isfinite(norm))
+            # Norm of finite FP32 gradients may overflow a FP32 sum-of-squares.
+            # Accumulate in FP64, then clip with a safe scalar.
+            norm=math.hypot(*(float(torch.linalg.vector_norm(p.grad.detach().double())) for p in params))
+            norm_ok=math.isfinite(norm)
+            if norm_ok and norm>max_grad_norm:
+                factor=max_grad_norm/(norm+1e-12)
+                for p in params:p.grad.mul_(factor)
         stepped = []
         hook = optimizer.register_step_post_hook(lambda *args: stepped.append(True))
         try:
@@ -119,7 +131,10 @@ class UpdateClock:
                 # If only the norm reduction overflowed, skip manually.
                 if not finite or norm_ok:
                     scaler.step(optimizer)
-                scaler.update()
+                if finite and not norm_ok:
+                    scaler.update(new_scale=scaler.get_scale()*scaler.get_backoff_factor())
+                else:
+                    scaler.update()
             elif norm_ok:
                 optimizer.step()
         finally:

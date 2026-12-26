@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+from bisect import bisect_left,bisect_right
 from typing import Iterable
 import numpy as np
 
@@ -56,20 +57,90 @@ def phrases(timing: Iterable[RawTimingPoint], duration_ms: int, *, bars: int = 2
     return tuple(out)
 
 
-def phrase_observations(events: Iterable[Event], phrase: Phrase) -> dict:
-    """Measured geometry, not inferred piano/voice style or human quality labels."""
-    ev=validate(events)
-    starts=[e for e in ev if phrase.start_ms<=e.start_ms<phrase.stop_ms]
-    by_time={e.start_ms for e in starts}
-    span=float(phrase.stop_ms-phrase.start_ms)/1000
-    if span<=0:raise ValueError('empty phrase')
-    hold=[e for e in starts if e.kind=='ln']
-    overlap=sum(max(Fraction(0),min(phrase.stop_ms,e.end_ms)-max(phrase.start_ms,e.start_ms)) for e in ev if e.kind=='ln')
-    return {'note_count':len(starts),'onset_count':len(by_time),'nps':len(starts)/span,
-            'ln_count':len(hold),'micro_ln_count':sum(e.end_ms-e.start_ms<=60 for e in hold),
-            'simultaneous_extra_notes':len(starts)-len(by_time),
-            'lane_occupancy_fraction':float(overlap/(4*(phrase.stop_ms-phrase.start_ms))),
-            'meter_known':phrase.meter is not None,'human_style_known':False,'source_label_known':False}
+@dataclass(frozen=True)
+class ObservationSpan:
+    """A duration-supported target span, retaining all original physical pieces."""
+    start_ms: Fraction
+    stop_ms: Fraction
+    segments: tuple[Phrase,...]
+
+    @property
+    def meter(self):
+        meters={p.meter for p in self.segments}
+        return next(iter(meters)) if len(meters)==1 else None
+
+
+def observation_spans(segments: Iterable[Phrase], *, min_duration_ms: int=250) -> tuple[ObservationSpan,...]:
+    """Coalesce only undersupported target fragments; never rewrite red-lines.
+
+    Fixed explicit support threshold, not a learned musical phrase boundary.
+    A remaining short tail joins its predecessor; a whole short song remains
+    short and its rate target is masked.
+    """
+    if type(min_duration_ms) is not int or min_duration_ms<1:
+        raise ValueError('invalid minimum target support')
+    spans=tuple(segments)
+    if any(p.stop_ms<=p.start_ms for p in spans) or any(a.stop_ms!=b.start_ms for a,b in zip(spans,spans[1:])):
+        raise ValueError('segments must be ordered and contiguous')
+    out=[];pending=[]
+    for p in spans:
+        pending.append(p)
+        if p.stop_ms-pending[0].start_ms>=min_duration_ms:
+            out.append(ObservationSpan(pending[0].start_ms,p.stop_ms,tuple(pending)));pending=[]
+    if pending:
+        if out:
+            prev=out.pop();pending=list(prev.segments)+pending
+        out.append(ObservationSpan(pending[0].start_ms,pending[-1].stop_ms,tuple(pending)))
+    return tuple(out)
+
+
+class PhraseObservations:
+    """One validated, ordered event index for an entire set of target spans."""
+    def __init__(self,events: Iterable[Event]):
+        self.events=validate(events)
+        self.starts=[e.start_ms for e in self.events]
+        self.lanes=[]
+        for lane in range(4):
+            hold=[e for e in self.events if e.kind=='ln' and e.lane==lane]
+            starts=[e.start_ms for e in hold];ends=[e.end_ms for e in hold]
+            prefix=[0]
+            for a,b in zip(starts,ends):prefix.append(prefix[-1]+b-a)
+            self.lanes.append((starts,ends,prefix))
+
+    def occupied(self,t):
+        total=Fraction(0)
+        for starts,ends,prefix in self.lanes:
+            i=bisect_right(ends,t)
+            total+=prefix[i]
+            if i<len(starts) and starts[i]<t:total+=t-starts[i]
+        return total
+
+    def observe(self,phrase: Phrase | ObservationSpan, *, min_density_ms: int=250) -> dict:
+        if type(min_density_ms) is not int or min_density_ms<1:
+            raise ValueError('invalid minimum density support')
+        duration=phrase.stop_ms-phrase.start_ms
+        if duration<=0:raise ValueError('empty phrase')
+        i=bisect_left(self.starts,math.ceil(phrase.start_ms));j=bisect_left(self.starts,math.ceil(phrase.stop_ms))
+        starts=self.events[i:j];by_time={e.start_ms for e in starts}
+        hold=[e for e in starts if e.kind=='ln']
+        overlap=self.occupied(phrase.stop_ms)-self.occupied(phrase.start_ms)
+        seconds=float(duration)/1000;known=duration>=min_density_ms
+        return {'note_count':len(starts),'onset_count':len(by_time),'duration_ms':float(duration),
+                'raw_nps_diagnostic':len(starts)/seconds,'nps':len(starts)/seconds if known else None,
+                'density_known':known,'density_weight_seconds':seconds if known else 0.,
+                'ln_count':len(hold),'micro_ln_count':sum(e.end_ms-e.start_ms<=60 for e in hold),
+                'simultaneous_extra_notes':len(starts)-len(by_time),
+                'lane_occupancy_fraction':float(overlap/(4*duration)),
+                'meter_known':phrase.meter is not None,'human_style_known':False,'source_label_known':False}
+
+
+def phrase_observations(events: Iterable[Event], phrase: Phrase | ObservationSpan, *, min_density_ms: int=250) -> dict:
+    return PhraseObservations(events).observe(phrase,min_density_ms=min_density_ms)
+
+
+def observations_many(events: Iterable[Event], spans: Iterable[Phrase | ObservationSpan], *, min_density_ms: int=250):
+    index=PhraseObservations(events)
+    return tuple(index.observe(p,min_density_ms=min_density_ms) for p in spans)
 
 
 def sample_support(wave: np.ndarray | None, sample_rate: int, *, start_ms: int, stop_ms: int, frame_ms: int = 1,

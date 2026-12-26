@@ -11,7 +11,7 @@ class TestDecoder(unittest.TestCase):
         self.d=24;self.m=EventDecoder(6,d=self.d,heads=4)
         self.audio=AudioContext(torch.randn(1,5,24),torch.randn(1,2,24),
             torch.tensor([[True,True,True,True,False]]),torch.ones(1,2,dtype=torch.bool),
-            torch.ones(1,5,1),torch.tensor([[0,0,1,1,0]]))
+            torch.ones(1,5,1),torch.tensor([[0,0,1,1,0]]),frame_ms=torch.tensor([[0,10,20,30,0]]))
         self.h=torch.randn(1,3,6);self.t=torch.tensor([[0,12,17]])
         self.v=torch.ones(1,3,dtype=torch.bool)
     def test_future_event_history_cannot_change_earlier_query(self):

@@ -72,10 +72,10 @@ def main(argv=None) -> int:
         if args.command == 'review-template':
             inv = read_json(args.inventory)
             verify_digest(inv, 'inventory_sha256')
-            if not inv['ready_for_review']:
+            if inv.get('version')!=2 or not inv['ready_for_review']:
                 raise ValueError('incomplete inventory; resolve unreadable inputs first')
             decisions = {r['record_id']: {'kind': 'unreviewed', 'evidence': '', 'parents': [], 'families': [],
-                                          'chart': r['chart'], 'source': r['source']} for r in inv['records']}
+                                          'chart': r['chart'], 'source': r['source'], 'beatmap_id':r.get('beatmap_id',''), 'revision_role':'unreviewed'} for r in inv['records']}
             result = {'inventory_sha256': inv['inventory_sha256'], 'family_review_complete': False, 'evidence': '',
                       'rejections_sha256': None, 'expected_rejections_sha256': digest(inv['rejected']), 'decisions': decisions}
             write_new(args.output, result)
@@ -101,7 +101,8 @@ def main(argv=None) -> int:
                                   dev_fraction=policy['dev_fraction'], test_fraction=policy['test_fraction'])
                 if expected != result:
                     raise ValueError('manifest differs from recomputed reviewed split')
-        print(json.dumps({'manifest_sha256': result['manifest_sha256'], 'counts': result['counts']}))
+        print(json.dumps({'manifest_sha256': result['manifest_sha256'], 'counts': result['counts'],
+                          'verified_scope': ('reviewed_inventory_rescanned' if args.input else 'reviewed_inventory' if args.inventory else 'structural_only') if args.command=='verify' else 'reviewed_inventory'}))
         return 0
     except (OSError, ValueError, KeyError, TypeError) as e:
         print(f'V6 G0: {e}', file=sys.stderr)

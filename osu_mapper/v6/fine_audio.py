@@ -8,7 +8,23 @@ from __future__ import annotations
 import numpy as np
 
 
-def fine_audio(wave: np.ndarray | None, sample_rate: int, physical_samples: int,
+class PreparedFineAudio:
+    """Validated immutable sample-grid input, reused across exact crops."""
+    def __init__(self,wave: np.ndarray, sample_rate: int):
+        if type(sample_rate) is not int or sample_rate<1000:
+            raise ValueError("invalid prepared sample clock")
+        x=np.array(wave,dtype=np.float64,copy=True)
+        if x.ndim==1:x=x[:,None]
+        if x.ndim!=2 or not x.shape[1] or not np.isfinite(x).all():
+            raise ValueError("invalid source samples")
+        x.setflags(write=False)
+        self._wave=x;self.sample_rate=sample_rate;self.physical_samples=len(x)
+
+    def crop(self,start_ms:int,stop_ms:int,*,group_ms:int=10):
+        return fine_audio(self,self.sample_rate,self.physical_samples,start_ms,stop_ms,group_ms=group_ms)
+
+
+def fine_audio(wave: np.ndarray | PreparedFineAudio | None, sample_rate: int, physical_samples: int,
                start_ms: int, stop_ms: int, *, group_ms: int = 10, expected_channels: int | None = None) -> dict[str, np.ndarray]:
     """Compute signed crops in absolute ms; groups keep true 1-ms subbins.
 
@@ -23,8 +39,12 @@ def fine_audio(wave: np.ndarray | None, sample_rate: int, physical_samples: int,
         raise ValueError("invalid physical extent")
     if expected_channels is not None and (type(expected_channels) is not int or expected_channels < 1):
         raise ValueError("invalid expected channel count")
-    x = None if wave is None else np.asarray(wave, dtype=np.float64)
-    if x is not None:
+    if isinstance(wave,PreparedFineAudio):
+        if sample_rate!=wave.sample_rate or physical_samples!=wave.physical_samples:raise ValueError("prepared sample clock mismatch")
+        x=wave._wave
+    else:
+        x = None if wave is None else np.asarray(wave,dtype=np.float64)
+    if x is not None and not isinstance(wave,PreparedFineAudio):
         if x.ndim == 1: x = x[:, None]
         if x.ndim != 2 or x.shape[0] != physical_samples or not x.shape[1] or not np.isfinite(x).all():
             raise ValueError("unaligned or invalid source")
